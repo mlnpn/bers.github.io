@@ -1,0 +1,349 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>黒板消し忘れ防止システム (Web版)</title>
+  <style>
+    body {
+      font-family: "Meiryo", "Noto Sans CJK JP", sans-serif;
+      background-color: #f4f6f9;
+      color: #333;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      margin: 0;
+      padding: 20px;
+    }
+    h1 {
+      font-size: 22px;
+      margin-bottom: 12px;
+    }
+    .canvas-container {
+      position: relative;
+      width: 640px;
+      height: 480px;
+      background: #000;
+      border-radius: 8px;
+      overflow: hidden;
+      box-shadow: 0 4px 12px rgba(0,0,0,0.15);
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+    .controls {
+      margin-top: 15px;
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+      justify-content: center;
+    }
+    button {
+      font-family: inherit;
+      font-size: 14px;
+      font-weight: bold;
+      padding: 10px 18px;
+      border: none;
+      border-radius: 6px;
+      cursor: pointer;
+      color: white;
+      transition: opacity 0.2s;
+    }
+    button:hover {
+      opacity: 0.85;
+    }
+    .btn-save {
+      background-color: #4CAF50;
+    }
+    .btn-test {
+      background-color: #2196F3;
+    }
+    .btn-stop {
+      background-color: #f44336;
+    }
+    .status-box {
+      margin-top: 14px;
+      padding: 12px 20px;
+      background: white;
+      border-radius: 6px;
+      box-shadow: 0 2px 6px rgba(0,0,0,0.08);
+      font-size: 15px;
+      font-weight: bold;
+      min-width: 600px;
+      text-align: center;
+    }
+    .note {
+      margin-top: 10px;
+      font-size: 12px;
+      color: #666;
+    }
+  </style>
+</head>
+<body>
+
+  <h1>黒板消し忘れ防止システム</h1>
+
+  <div class="canvas-container">
+    <video id="video" width="640" height="480" autoplay playsinline style="display:none;"></video>
+    <canvas id="canvas" width="640" height="480"></canvas>
+  </div>
+
+  <div class="controls">
+    <button class="btn-save" id="btnSave">📸 綺麗な黒板を基準として保存 ('S'キー)</button>
+    <button class="btn-test" id="btnTestMode">🕒 強制監視テスト: OFF</button>
+    <button class="btn-stop" id="btnQuit">⏹️ 監視停止 ('Q'キー2回)</button>
+  </div>
+
+  <div class="status-box" id="statusLabel">状態: カメラを起動しています...</div>
+  <div class="note">※ブラウザの仕様上、最初に画面上のどこかを1回クリックするとアラーム音が鳴るようになります。</div>
+
+  <!-- アラーム音声（同じフォルダのalert.mp3を読み込み） -->
+  <audio id="alertAudio" src="alert.mp3" loop></audio>
+
+  <script>
+    const video = document.getElementById('video');
+    const canvas = document.getElementById('canvas');
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    const statusLabel = document.getElementById('statusLabel');
+    const btnSave = document.getElementById('btnSave');
+    const btnTestMode = document.getElementById('btnTestMode');
+    const btnQuit = document.getElementById('btnQuit');
+    const alertAudio = document.getElementById('alertAudio');
+
+    // --- 内部パラメータ ---
+    let bgGray = null;              // 基準画像のグレースケール配列
+    let currentRoiGray = null;      // 現在のROIグレースケール配列
+    const CHALK_THRESHOLD = 3.0;    // 変化率しきい値（%）
+    const ALERT_DELAY = 5000;       // アラートまでの遅延（ミリ秒 = 5秒）
+    let detectStartTime = null;
+    let isPlaying = false;
+    let isRunning = true;
+    let forceMonitor = false;       // 時間外でもテスト監視するフラグ
+
+    let notifyTimer = 0;            // Sキー保存通知タイマー
+    let isWaitingQuit = false;      // Qキー2段階確認フラグ
+    let quitPromptTime = 0;         // Qキー初回押下時刻
+
+    // 休み時間スケジュール設定 [開始時, 開始分, 終了時, 終了分]
+    const RECESS_SCHEDULE = [
+      [10, 40, 10, 50],
+      [11, 40, 11, 50],
+      [13, 20, 13, 40],
+      [14, 30, 14, 40],
+      [15, 30, 15, 40]
+    ];
+
+    // --- カメラの起動 ---
+    async function initCamera() {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: { width: 640, height: 480, facingMode: "environment" },
+          audio: false
+        });
+        video.srcObject = stream;
+        video.onloadedmetadata = () => {
+          requestAnimationFrame(updateFrame);
+        };
+      } catch (err) {
+        statusLabel.textContent = "エラー: カメラにアクセスできません（許可設定や接続を確認してください）";
+        statusLabel.style.color = "red";
+      }
+    }
+
+    // --- 休み時間判定 ---
+    function isRecessNow() {
+      if (forceMonitor) return true;
+      const now = new Date();
+      const currentMinutes = now.getHours() * 60 + now.getMinutes();
+
+      for (const [sh, sm, eh, em] of RECESS_SCHEDULE) {
+        const startMin = sh * 60 + sm;
+        const endMin = eh * 60 + em;
+        if (currentMinutes >= startMin && currentMinutes <= endMin) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    // --- 基準画像の保存 ('S'キー / ボタン) ---
+    function captureBackground() {
+      if (!isRunning || !currentRoiGray) return;
+      bgGray = new Uint8Array(currentRoiGray);
+      notifyTimer = Date.now();
+    }
+
+    // --- 2段階停止処理 ('Q'キー) ---
+    function handleQuit() {
+      if (!isRunning) return;
+      const now = Date.now();
+      if (isWaitingQuit && (now - quitPromptTime <= 3000)) {
+        stopApp();
+      } else {
+        isWaitingQuit = true;
+        quitPromptTime = now;
+      }
+    }
+
+    function stopApp() {
+      isRunning = false;
+      stopAlarm();
+      if (video.srcObject) {
+        video.srcObject.getTracks().forEach(track => track.stop());
+      }
+      ctx.fillStyle = "#222";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.fillStyle = "#fff";
+      ctx.font = "20px Meiryo, sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText("監視を終了しました（再起動するにはページを再読み込み）", canvas.width / 2, canvas.height / 2);
+      statusLabel.textContent = "状態: 監視停止済み";
+      statusLabel.style.color = "#666";
+    }
+
+    // --- アラーム再生・停止（alert.mp3がない場合は電子音で代用） ---
+    let audioCtx = null;
+    let beepInterval = null;
+
+    function playAlarm() {
+      if (isPlaying) return;
+      isPlaying = true;
+      alertAudio.play().catch(() => {
+        // alert.mp3が見つからない/未許可の場合はブラウザ内蔵ビープ音を鳴らす
+        if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        beepInterval = setInterval(() => {
+          const osc = audioCtx.createOscillator();
+          osc.type = "sine";
+          osc.frequency.setValueAtTime(880, audioCtx.currentTime);
+          osc.connect(audioCtx.destination);
+          osc.start();
+          osc.stop(audioCtx.currentTime + 0.2);
+        }, 500);
+      });
+    }
+
+    function stopAlarm() {
+      if (!isPlaying) return;
+      isPlaying = false;
+      alertAudio.pause();
+      alertAudio.currentTime = 0;
+      if (beepInterval) {
+        clearInterval(beepInterval);
+        beepInterval = null;
+      }
+    }
+
+    // --- メイン画像処理ループ ---
+    function updateFrame() {
+      if (!isRunning) return;
+
+      const w = canvas.width;
+      const h = canvas.height;
+      ctx.drawImage(video, 0, 0, w, h);
+
+      // 監視対象領域（中央 20%〜80%）
+      const roiX = Math.floor(w * 0.2);
+      const roiY = Math.floor(h * 0.2);
+      const roiW = Math.floor(w * 0.6);
+      const roiH = Math.floor(h * 0.6);
+
+      const imgData = ctx.getImageData(roiX, roiY, roiW, roiH);
+      const pixels = imgData.data;
+      const numPixels = roiW * roiH;
+      const gray = new Uint8Array(numPixels);
+
+      // グレースケール変換
+      for (let i = 0, j = 0; i < pixels.length; i += 4, j++) {
+        gray[j] = 0.299 * pixels[i] + 0.587 * pixels[i + 1] + 0.114 * pixels[i + 2];
+      }
+      currentRoiGray = gray;
+
+      let statusText = "";
+      let boxColor = "#00FF00"; // 緑色
+      const now = Date.now();
+
+      // 1. Qキー2段階停止の確認表示
+      if (isWaitingQuit && (now - quitPromptTime <= 3000)) {
+        statusText = "⚠️ 監視を終了しますか？ もう一度 'q' キーを押すと終了します！";
+        boxColor = "#FF0000";
+      } else if (isWaitingQuit && (now - quitPromptTime > 3000)) {
+        isWaitingQuit = false;
+      }
+
+      // 2. Sキー保存通知表示（2秒間）
+      if (!isWaitingQuit && (now - notifyTimer < 2000)) {
+        statusText = "✅ 基準画像を更新・保存しました！";
+        boxColor = "#FFFF00";
+      }
+
+      // 3. 通常の監視／スタンバイ判定
+      if (!isWaitingQuit && (now - notifyTimer >= 2000)) {
+        if (isRecessNow()) {
+          if (bgGray !== null) {
+            let changedPixels = 0;
+            for (let i = 0; i < numPixels; i++) {
+              if (Math.abs(bgGray[i] - gray[i]) > 25) {
+                changedPixels++;
+              }
+            }
+            const chalkRatio = (changedPixels / numPixels) * 100;
+            statusText = `【休み時間中】監視中 (変化率: ${chalkRatio.toFixed(1)}%)`;
+
+            if (chalkRatio > CHALK_THRESHOLD) {
+              if (detectStartTime === null) detectStartTime = now;
+              if (now - detectStartTime > ALERT_DELAY) {
+                playAlarm();
+                boxColor = "#FF0000";
+              }
+            } else {
+              detectStartTime = null;
+              stopAlarm();
+            }
+          } else {
+            statusText = "【休み時間中】'S' キーを押して綺麗な黒板を保存してください";
+            boxColor = "#FF0000";
+          }
+        } else {
+          detectStartTime = null;
+          stopAlarm();
+          statusText = "【授業中・時間外】スタンバイ状態";
+          boxColor = "#FFA500";
+        }
+      }
+
+      // 監視枠の描画
+      ctx.strokeStyle = boxColor;
+      ctx.lineWidth = 3;
+      ctx.strokeRect(roiX, roiY, roiW, roiH);
+
+      statusLabel.textContent = `状態: ${statusText}`;
+      statusLabel.style.color = (boxColor === "#FF0000") ? "#D32F2F" : "#333";
+
+      requestAnimationFrame(updateFrame);
+    }
+
+    // --- イベント登録（日本語IMEオン時の'と'/'た'にも対応） ---
+    window.addEventListener('keydown', (e) => {
+      const key = e.key.toLowerCase();
+      if (key === 's' || key === 'ｓ' || key === 'と') {
+        captureBackground();
+      } else if (key === 'q' || key === 'ｑ' || key === 'た') {
+        handleQuit();
+      }
+    });
+
+    btnSave.addEventListener('click', captureBackground);
+    btnQuit.addEventListener('click', handleQuit);
+    btnTestMode.addEventListener('click', () => {
+      forceMonitor = !forceMonitor;
+      btnTestMode.textContent = forceMonitor ? "🕒 強制監視テスト: ON" : "🕒 強制監視テスト: OFF";
+      btnTestMode.style.backgroundColor = forceMonitor ? "#FF9800" : "#2196F3";
+    });
+
+    // アプリ開始
+    initCamera();
+  </script>
+</body>
+</html>
